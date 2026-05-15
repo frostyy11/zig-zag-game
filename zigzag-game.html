@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>ZigZag</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html, body { width:100%; height:100%; overflow:hidden; background:#1a1a2e; }
+body { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; user-select:none; touch-action:none; }
+canvas { display:block; position:absolute; top:0; left:0; }
+
+#score {
+  position:absolute; top:24px; left:0; width:100%; text-align:center;
+  font-size:64px; font-weight:800; color:#fff; letter-spacing:-2px;
+  text-shadow:0 4px 0 rgba(0,0,0,0.25);
+  pointer-events:none; font-variant-numeric:tabular-nums;
+}
+#gems {
+  position:absolute; top:96px; left:0; width:100%; text-align:center;
+  font-size:16px; font-weight:700; color:#fbbf24; letter-spacing:2px;
+  pointer-events:none;
+}
+
+.screen {
+  position:absolute; inset:0; display:flex; flex-direction:column;
+  align-items:center; justify-content:center;
+  background:rgba(20,16,36,0.94); backdrop-filter:blur(4px);
+}
+.screen.hidden { display:none; }
+
+#title { font-size:64px; font-weight:800; color:#fff; letter-spacing:-3px; margin-bottom:4px; }
+#title span { color:#a78bfa; }
+.sub { font-size:11px; color:#9ca3af; letter-spacing:5px; text-transform:uppercase; margin-bottom:48px; }
+.btn {
+  background:#a78bfa; color:#1a1a2e; border:none; cursor:pointer;
+  font-family:inherit; font-size:14px; font-weight:800; letter-spacing:3px;
+  text-transform:uppercase; padding:18px 56px; border-radius:6px;
+  box-shadow:0 4px 0 #7c3aed;
+  transition:transform .08s, box-shadow .08s;
+}
+.btn:active { transform:translateY(2px); box-shadow:0 2px 0 #7c3aed; }
+
+#best { font-size:13px; color:#9ca3af; margin-top:24px; letter-spacing:2px; }
+
+#go-tag { font-size:11px; color:#9ca3af; letter-spacing:5px; text-transform:uppercase; margin-bottom:8px; }
+#go-score { font-size:88px; font-weight:800; color:#fff; letter-spacing:-4px; line-height:1; }
+#go-best { font-size:13px; letter-spacing:2px; margin:8px 0 40px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="score">0</div>
+<div id="gems">◆ 0</div>
+
+<div id="start-scr" class="screen">
+  <div id="title">ZIG<span>ZAG</span></div>
+  <div class="sub">Tap to turn</div>
+  <button class="btn" id="start-btn">PLAY</button>
+  <div id="best">BEST &nbsp; 0</div>
+</div>
+
+<div id="go-scr" class="screen hidden">
+  <div id="go-tag">GAME OVER</div>
+  <div id="go-score">0</div>
+  <div id="go-best"></div>
+  <button class="btn" id="retry-btn">RETRY</button>
+</div>
+
+<script>
+'use strict';
+
+// ─── CANVAS ─────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width  = W * DPR;
+  canvas.height = H * DPR;
+  canvas.style.width  = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ─── DOM REFS ───────────────────────────────────────────────────────────────
+const scoreEl   = document.getElementById('score');
+const gemsEl    = document.getElementById('gems');
+const startScr  = document.getElementById('start-scr');
+const goScr     = document.getElementById('go-scr');
+const goScoreEl = document.getElementById('go-score');
+const goBestEl  = document.getElementById('go-best');
+const bestEl    = document.getElementById('best');
+
+document.getElementById('start-btn').addEventListener('click', e => { e.stopPropagation(); startGame(); });
+document.getElementById('retry-btn').addEventListener('click', e => { e.stopPropagation(); startGame(); });
+
+// ─── ISOMETRIC PROJECTION ───────────────────────────────────────────────────
+// World coords (x, z) are flat — x = right, z = forward (into screen)
+// Iso projection: screen_x = (x - z) * TILE * cos(30°), screen_y = (x + z) * TILE * sin(30°)
+// In ZigZag, the camera looks down a diagonal axis so both x and z increase as ball moves forward.
+
+const TILE = 60;  // tile size in iso units (will be scaled to screen)
+let tileScale = 1;
+
+function project(x, z) {
+  // Iso: ball moves in +x or +z direction (both come toward camera)
+  // We rotate so movement direction is "down" on screen
+  const sx = (x - z) * TILE * tileScale * 0.866;     // cos(30°)
+  const sy = (x + z) * TILE * tileScale * 0.5;       // sin(30°)
+  return { x: sx, y: sy };
+}
+
+// ─── PATH GENERATION ────────────────────────────────────────────────────────
+// The path is a sequence of tiles. Each tile is at integer (x, z).
+// Direction alternates: ball either moves +x (right) or +z (forward).
+// At each "corner" the direction changes 90°.
+//
+// We generate segments: each segment is a run of N tiles in one direction.
+
+let path = [];        // array of {x, z}
+let segments = [];    // array of {dir: 'x'|'z', length, startIdx}
+
+function generatePath(targetLength) {
+  // Last position
+  let lastX = path.length ? path[path.length - 1].x : 0;
+  let lastZ = path.length ? path[path.length - 1].z : 0;
+  let lastDir = segments.length ? segments[segments.length - 1].dir : 'x';
+
+  while (path.length < targetLength) {
+    // alternate direction
+    const dir = (lastDir === 'x') ? 'z' : 'x';
+    const len = 2 + Math.floor(Math.random() * 4); // 2-5 tiles per segment
+    const startIdx = path.length;
+
+    for (let i = 0; i < len; i++) {
+      if (dir === 'x') lastX += 1;
+      else             lastZ += 1;
+      path.push({ x: lastX, z: lastZ });
+    }
+    segments.push({ dir, length: len, startIdx });
+    lastDir = dir;
+  }
+}
+
+// Find which path index is closest to a given (x, z) position
+function tileIndexAt(x, z) {
+  // since path is monotonically increasing, we can do simple search
+  // round to nearest int
+  const rx = Math.round(x);
+  const rz = Math.round(z);
+  for (let i = 0; i < path.length; i++) {
+    if (path[i].x === rx && path[i].z === rz) return i;
+  }
+  return -1;
+}
+
+// ─── GEMS ───────────────────────────────────────────────────────────────────
+let gems = [];  // {x, z, collected}
+
+function placeGems() {
+  // place a gem every ~8 tiles on the path
+  for (let i = 0; i < path.length; i++) {
+    if (i % 8 === 6 && !gems.some(g => g._pathIdx === i)) {
+      gems.push({ x: path[i].x, z: path[i].z, collected: false, _pathIdx: i });
+    }
+  }
+}
+
+// ─── BALL STATE ─────────────────────────────────────────────────────────────
+const ball = {
+  x: 0, z: 0,           // float world position
+  dir: 'x',             // 'x' or 'z' — direction of motion
+  alive: true,
+  fallY: 0,             // for death animation
+  fallVY: 0,
+  trail: []             // for trail rendering
+};
+
+const BALL_SPEED = 2.8;  // tiles per second
+
+// ─── GAME STATE ─────────────────────────────────────────────────────────────
+let running    = false;
+let rafId      = 0;
+let lastTs     = 0;
+let score      = 0;
+let gemCount   = 0;
+let bestScore  = 0;
+let particles  = [];
+
+function initGame() {
+  path     = [];
+  segments = [];
+  gems     = [];
+  particles = [];
+
+  // starting platform — wider area so the ball spawns safely
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      path.push({ x: i, z: j, _start: true });
+    }
+  }
+  segments.push({ dir: 'x', length: 1, startIdx: 0 });
+
+  // Continue path from corner (2,2)
+  let lastX = 2, lastZ = 2;
+  let lastDir = Math.random() < 0.5 ? 'x' : 'z';
+
+  // Generate first segment forward from start
+  for (let s = 0; s < 30; s++) {
+    const dir = lastDir;
+    const len = 2 + Math.floor(Math.random() * 4);
+    const startIdx = path.length;
+    for (let i = 0; i < len; i++) {
+      if (dir === 'x') lastX += 1;
+      else             lastZ += 1;
+      path.push({ x: lastX, z: lastZ });
+    }
+    segments.push({ dir, length: len, startIdx });
+    lastDir = (dir === 'x') ? 'z' : 'x';
+  }
+
+  // Ball at top corner of start platform
+  ball.x = 1;
+  ball.z = 1;
+  ball.dir = Math.random() < 0.5 ? 'x' : 'z';
+  ball.alive = true;
+  ball.fallY = 0;
+  ball.fallVY = 0;
+  ball.trail = [];
+
+  score = 0;
+  gemCount = 0;
+  scoreEl.textContent = '0';
+  gemsEl.textContent  = '◆ 0';
+  bestEl.textContent  = 'BEST  ' + bestScore;
+
+  // snap camera to ball — prevents pan-back on retry
+  cam.x = ball.x;
+  cam.z = ball.z;
+
+  // reset score tracking float
+  scoreFloat = ball.x + ball.z;
+
+  // pre-place gems
+  for (let i = 9; i < path.length; i += 8) {
+    gems.push({ x: path[i].x, z: path[i].z, collected: false, _pathIdx: i });
+  }
+}
+
+function tap() {
+  if (!running || !ball.alive) return;
+  ball.dir = (ball.dir === 'x') ? 'z' : 'x';
+}
+
+function startGame() {
+  startScr.classList.add('hidden');
+  goScr.classList.add('hidden');
+  cancelAnimationFrame(rafId);
+  running = false;
+  initGame();
+  running = true;
+  lastTs  = 0;
+  rafId   = requestAnimationFrame(loop);
+}
+
+function endGame() {
+  running = false;
+  if (score > bestScore) {
+    bestScore = score;
+    goBestEl.textContent = '✦ NEW BEST ✦';
+    goBestEl.style.color = '#fbbf24';
+  } else {
+    goBestEl.textContent = 'BEST  ' + bestScore;
+    goBestEl.style.color = '#9ca3af';
+  }
+  goScoreEl.textContent = score;
+  goScr.classList.remove('hidden');
+}
+
+// ─── PARTICLES ──────────────────────────────────────────────────────────────
+function burst(x, z, color) {
+  for (let i = 0; i < 12; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const s = 2 + Math.random() * 3;
+    particles.push({
+      x, z,
+      vx: Math.cos(a) * s * 0.06,
+      vz: Math.sin(a) * s * 0.06,
+      vy: -2 - Math.random() * 2,
+      y: 0,
+      life: 1,
+      decay: 0.025,
+      color
+    });
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt * 60;
+    p.z += p.vz * dt * 60;
+    p.y += p.vy * dt * 60;
+    p.vy += 0.3 * dt * 60;
+    p.life -= p.decay * dt * 60;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// ─── CAMERA ─────────────────────────────────────────────────────────────────
+// Camera follows the ball — keeps ball at a fixed screen position
+let cam = { x: 0, z: 0 };
+
+function updateCamera(dt) {
+  cam.x += (ball.x - cam.x) * Math.min(1, 8 * dt);
+  cam.z += (ball.z - cam.z) * Math.min(1, 8 * dt);
+}
+
+// where on screen does (worldX, worldZ) appear?
+function worldToScreen(wx, wz, wy) {
+  const p = project(wx - cam.x, wz - cam.z);
+  return {
+    x: W / 2 + p.x,
+    y: H * 0.55 + p.y - (wy || 0)
+  };
+}
+
+// ─── DRAWING ────────────────────────────────────────────────────────────────
+function setTileScale() {
+  // Scale so that ~6 tiles fit across screen comfortably
+  const targetW = W / 7;
+  tileScale = targetW / TILE;
+}
+
+function drawTile(wx, wz, opts) {
+  opts = opts || {};
+  // four corners of unit tile at (wx, wz)
+  const c0 = worldToScreen(wx,       wz);
+  const c1 = worldToScreen(wx + 1,   wz);
+  const c2 = worldToScreen(wx + 1,   wz + 1);
+  const c3 = worldToScreen(wx,       wz + 1);
+
+  // cull
+  if (Math.min(c0.y, c1.y, c2.y, c3.y) > H + 80) return false;
+  if (Math.max(c0.y, c1.y, c2.y, c3.y) < -80)    return false;
+  if (Math.min(c0.x, c1.x, c2.x, c3.x) > W + 80) return false;
+  if (Math.max(c0.x, c1.x, c2.x, c3.x) < -80)    return false;
+
+  // top face only — clean flat tile
+  ctx.beginPath();
+  ctx.moveTo(c0.x, c0.y);
+  ctx.lineTo(c1.x, c1.y);
+  ctx.lineTo(c2.x, c2.y);
+  ctx.lineTo(c3.x, c3.y);
+  ctx.closePath();
+  ctx.fillStyle = opts.top || '#f5f3ff';
+  ctx.fill();
+
+  return true;
+}
+
+function drawPath() {
+  // Sort path back-to-front by (x + z) descending (farther = drawn first)
+  // Since path is roughly monotonic, we can iterate in order
+  for (let i = path.length - 1; i >= 0; i--) {
+    const t = path[i];
+    // skip tiles way behind or way ahead of camera
+    if (t.x + t.z < cam.x + cam.z - 12) continue;
+    if (t.x + t.z > cam.x + cam.z + 24) continue;
+
+    const isStart = t._start;
+    drawTile(t.x, t.z, {
+      top: isStart ? '#c4b5fd' : '#f5f3ff'
+    });
+  }
+}
+
+function drawGems(now) {
+  for (const g of gems) {
+    if (g.collected) continue;
+    if (g.x + g.z < cam.x + cam.z - 2) continue;
+    if (g.x + g.z > cam.x + cam.z + 18) continue;
+
+    const bob = Math.sin(now * 3 + g.x) * 4;
+    const s   = worldToScreen(g.x + 0.5, g.z + 0.5, 30 + bob);
+    const r   = 12 * tileScale;
+
+    // glow
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, r * 2, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(251, 191, 36, 0.15)';
+    ctx.fill();
+
+    // diamond gem
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.y - r);
+    ctx.lineTo(s.x + r * 0.7, s.y);
+    ctx.lineTo(s.x, s.y + r);
+    ctx.lineTo(s.x - r * 0.7, s.y);
+    ctx.closePath();
+    ctx.fillStyle = '#fbbf24';
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.y - r);
+    ctx.lineTo(s.x + r * 0.7, s.y);
+    ctx.lineTo(s.x, s.y);
+    ctx.closePath();
+    ctx.fillStyle = '#fde68a';
+    ctx.fill();
+  }
+}
+
+function drawBall() {
+  const yOffset = 18 + ball.fallY;
+  const s = worldToScreen(ball.x, ball.z, yOffset);
+  const r = 14 * tileScale;
+
+  // shadow
+  if (ball.alive) {
+    const sh = worldToScreen(ball.x, ball.z, 0);
+    ctx.beginPath();
+    ctx.ellipse(sh.x, sh.y + 4, r * 0.7, r * 0.25, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.fill();
+  }
+
+  // ball
+  const g = ctx.createRadialGradient(s.x - r * 0.35, s.y - r * 0.4, r * 0.1, s.x, s.y, r);
+  g.addColorStop(0, ball.alive ? '#ffffff' : '#fecaca');
+  g.addColorStop(0.5, ball.alive ? '#c4b5fd' : '#f87171');
+  g.addColorStop(1, ball.alive ? '#7c3aed' : '#991b1b');
+  ctx.beginPath();
+  ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+  ctx.fillStyle = g;
+  ctx.fill();
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    const s = worldToScreen(p.x, p.z, -p.y);
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, Math.max(1, 5 * tileScale * p.life), 0, Math.PI * 2);
+    ctx.fillStyle = p.color;
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawBackground() {
+  // Vertical gradient sky
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#1e1b3a');
+  g.addColorStop(0.5, '#2d2654');
+  g.addColorStop(1, '#1a1a2e');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+}
+
+// ─── PHYSICS ────────────────────────────────────────────────────────────────
+let scoreFloat = 0;  // tracks tiles passed (smooth scoring)
+
+function checkOnPath() {
+  // Ball is "on path" if its rounded position matches a path tile
+  // OR if any of the 4 corner-rounded positions match (gives some tolerance)
+  const rx = Math.round(ball.x);
+  const rz = Math.round(ball.z);
+  return path.some(t => t.x === rx && t.z === rz);
+}
+
+function updateBall(dt) {
+  if (!ball.alive) {
+    // falling
+    ball.fallVY += 30 * dt;
+    ball.fallY  -= ball.fallVY * dt * 60;
+    // also keep moving in last direction so it visibly flies off
+    if (ball.dir === 'x') ball.x += BALL_SPEED * dt * 0.7;
+    else                  ball.z += BALL_SPEED * dt * 0.7;
+
+    if (ball.fallY < -800) {
+      endGame();
+    }
+    return;
+  }
+
+  const move = BALL_SPEED * dt;
+  if (ball.dir === 'x') ball.x += move;
+  else                  ball.z += move;
+
+  // trail
+  ball.trail.push({ x: ball.x, z: ball.z, life: 1 });
+  if (ball.trail.length > 20) ball.trail.shift();
+
+  // check for tile passing (integer crossing increments score)
+  const newFloat = ball.x + ball.z;
+  if (Math.floor(newFloat) > Math.floor(scoreFloat)) {
+    score = Math.floor(newFloat) - 2; // offset for starting platform
+    if (score < 0) score = 0;
+    scoreEl.textContent = score;
+  }
+  scoreFloat = newFloat;
+
+  // gem collection
+  for (const g of gems) {
+    if (g.collected) continue;
+    const dx = (ball.x - 0.5) - g.x;
+    const dz = (ball.z - 0.5) - g.z;
+    if (Math.abs(dx) < 0.5 && Math.abs(dz) < 0.5) {
+      g.collected = true;
+      gemCount++;
+      gemsEl.textContent = '◆ ' + gemCount;
+      burst(g.x + 0.5, g.z + 0.5, '#fbbf24');
+    }
+  }
+
+  // generate more path if needed
+  const lastTile = path[path.length - 1];
+  if (lastTile.x + lastTile.z - (ball.x + ball.z) < 20) {
+    let lastX = lastTile.x, lastZ = lastTile.z;
+    let lastDir = segments.length ? segments[segments.length - 1].dir : 'x';
+    for (let s = 0; s < 15; s++) {
+      const dir = (lastDir === 'x') ? 'z' : 'x';
+      const len = 2 + Math.floor(Math.random() * 4);
+      const startIdx = path.length;
+      for (let i = 0; i < len; i++) {
+        if (dir === 'x') lastX += 1;
+        else             lastZ += 1;
+        path.push({ x: lastX, z: lastZ });
+      }
+      segments.push({ dir, length: len, startIdx });
+      lastDir = dir;
+    }
+    // add new gems
+    for (let i = path.length - 60; i < path.length; i++) {
+      if (i < 0) continue;
+      if (i % 8 === 6 && !gems.some(g => g._pathIdx === i)) {
+        gems.push({ x: path[i].x, z: path[i].z, collected: false, _pathIdx: i });
+      }
+    }
+  }
+
+  // prune old path — keep plenty of tiles behind so the ground stays visible
+  while (path.length > 200 && path[0].x + path[0].z < ball.x + ball.z - 20) {
+    path.shift();
+  }
+  gems = gems.filter(g => g.collected || g.x + g.z >= ball.x + ball.z - 10);
+
+  // check fall — ball must be over a path tile
+  if (!checkOnPath()) {
+    ball.alive = false;
+    ball.fallVY = 0;
+    burst(ball.x, ball.z, '#a78bfa');
+  }
+}
+
+// ─── MAIN LOOP ──────────────────────────────────────────────────────────────
+function loop(ts) {
+  if (!running) return;
+  if (!lastTs) lastTs = ts;
+  const dt = Math.min((ts - lastTs) / 1000, 0.05);
+  lastTs = ts;
+
+  setTileScale();
+  updateBall(dt);
+  updateCamera(dt);
+  updateParticles(dt);
+
+  // render
+  drawBackground();
+  drawPath();
+  drawGems(ts / 1000);
+  drawParticles();
+  drawBall();
+
+  rafId = requestAnimationFrame(loop);
+}
+
+// ─── INPUT ──────────────────────────────────────────────────────────────────
+function onTap(e) {
+  if (e && e.target && e.target.tagName === 'BUTTON') return;
+  if (e) e.preventDefault();
+  tap();
+}
+canvas.addEventListener('pointerdown', onTap);
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
+    e.preventDefault();
+    tap();
+  }
+});
+
+// ─── BOOT ───────────────────────────────────────────────────────────────────
+setTileScale();
+drawBackground();
+</script>
+</body>
+</html>
