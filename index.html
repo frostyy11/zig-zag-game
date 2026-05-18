@@ -15,8 +15,6 @@ html, body {
   width:100%; height:100%;
   overflow:hidden;
   background:#1a1a2e;
-  /* Safe area support for notched phones */
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
 body {
@@ -441,17 +439,13 @@ function worldToScreen(wx, wz, wy) {
   const p = project(wx - cam.x, wz - cam.z);
   return {
     x: W / 2 + p.x,
-    // Ball position slightly lower on tall phones (more sky visible)
-    y: H * (H / W > 1.8 ? 0.52 : 0.55) + p.y - (wy || 0)
+    y: H * 0.55 + p.y - (wy || 0)
   };
 }
 
 // ─── DRAWING ────────────────────────────────────────────────────────────────
 function setTileScale() {
-  // On very narrow screens tiles were too big; clamp for landscape too
-  const refW = Math.min(W, H * 1.2);
-  const targetW = refW / 7;
-  tileScale = targetW / TILE;
+  tileScale = (W / 7) / TILE;
 }
 
 function drawTile(wx, wz, opts) {
@@ -480,8 +474,8 @@ function drawTile(wx, wz, opts) {
 function drawPath() {
   for (let i = path.length - 1; i >= 0; i--) {
     const t = path[i];
-    if (t.x + t.z < cam.x + cam.z - 12) continue;
-    if (t.x + t.z > cam.x + cam.z + 24) continue;
+    if (t.x + t.z < cam.x + cam.z - 18) continue;
+    if (t.x + t.z > cam.x + cam.z + 30) continue;
     drawTile(t.x, t.z, { top: t._start ? '#c4b5fd' : '#f5f3ff' });
   }
 }
@@ -521,7 +515,7 @@ function drawGems(now) {
 }
 
 function drawBall() {
-  const yOffset = 18 + ball.fallY;
+  const yOffset = 18 * tileScale + ball.fallY;
   const s = worldToScreen(ball.x, ball.z, yOffset);
   const r = 14 * tileScale;
 
